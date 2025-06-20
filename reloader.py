@@ -31,10 +31,11 @@ from typing import Any, Callable, Iterator, Type, TypeVar, cast
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
+from watchdog.observers.api import BaseObserver
 from watchdog.utils.event_debouncer import EventDebouncer
 
 __author__ = "EcmaXp"
-__version__ = "0.17.0"
+__version__ = "0.17.1"
 __license__ = "MIT"
 __url__ = "https://pypi.org/project/reloader.py/"
 __all__ = [
@@ -69,7 +70,7 @@ class ReloadUnsupportedWarning(UserWarning):
 def create_module(name: str, file: str) -> ModuleType:
     module = ModuleType(name)
     module.__file__ = file
-    module.__cached__ = None
+    module.__cached__ = None  # type: ignore[attr-defined]
     module.__package__ = None
     return module
 
@@ -89,7 +90,7 @@ class FileSystemEventEmitter(FileSystemEventHandler):
     def __init__(
         self,
         callback: Callable[[FileSystemEvent], None],
-        observer: Observer = None,
+        observer: BaseObserver | None = None,
     ):
         self.observer = Observer() if observer is None else observer
         self.files = set()
@@ -136,11 +137,11 @@ class CodeChunk:
 
         for child in ast.walk(stmt):
             if hasattr(child, "lineno"):
-                lineno = min(lineno, child.lineno)
+                lineno = min(lineno, getattr(child, "lineno"))
             if hasattr(child, "end_lineno"):
-                end_lineno = max(end_lineno, child.end_lineno)
+                end_lineno = max(end_lineno, getattr(child, "end_lineno"))
 
-        return lineno, end_lineno
+        return int(lineno), int(end_lineno)
 
     def replace(self, new_code: str) -> CodeChunk:
         if not isinstance(self.stmt, REPLACEABLE_AST_TYPES):
@@ -316,9 +317,9 @@ class CodeModule:
         for stmt in reversed(tree.body):
             line, end_line = CodeChunk.get_linenos(stmt)
             code_chunk = CodeChunk(self.file, "".join(lines[line - 1 : end_line]), stmt)
-            lines[line - 1 : end_line] = [code_chunk]
+            lines[line - 1 : end_line] = [code_chunk]  # type: ignore[call-overload]
 
-        return lines
+        return lines  # type: ignore[return-value]
 
     def iter_reloadable_code_chunks(
         self, *, with_main: bool = False
@@ -450,7 +451,11 @@ class Watcher:
         self._interrupt = None
         self._watchdog_observer = Observer()
         self._watchdog_debouncer = EventDebouncer(
-            debounce_interval_seconds=debounce_interval or sys.float_info.min,
+            debounce_interval_seconds=(
+                int(debounce_interval * 1000) / 1000
+                if debounce_interval
+                else sys.float_info.min
+            ),  # type: ignore[arg-type]
             events_callback=self._events_callback,
         )
         self._watchdog_handler = FileSystemEventEmitter(
@@ -473,7 +478,7 @@ class Watcher:
                 if event.event_type not in ("modified", "created"):
                     continue
 
-                code_module = self._code_modules.get(event.src_path)
+                code_module = self._code_modules.get(event.src_path)  # type: ignore[arg-type]
                 if code_module:
                     new_events.append(code_module)
 
@@ -670,7 +675,7 @@ class ScriptModuleReloader(Reloader):
 
     @property
     def global_dict(self) -> dict[str, Any]:
-        return self.script_module.module.__dict__ if self.script_module else None
+        return self.script_module.module.__dict__
 
 
 class ScriptModuleLoopReloader(ScriptModuleReloader, LoopReloader):
@@ -755,7 +760,7 @@ def get_reloader_cls(reloader_cls: Type[T], loop: bool) -> Type[T]:
     }[reloader_cls][not loop]
 
 
-parser = argparse.ArgumentParser(description=__doc__.strip())
+parser = argparse.ArgumentParser(description=(__doc__ or "").strip())
 parser.add_argument("-i", "--interactive", action="store_true")
 parser.add_argument("-c", "--code", type=str)
 parser.add_argument("-m", "--module", type=str)
@@ -803,6 +808,8 @@ def main():
             if not spec:
                 parser.error(f"module not found: {module_name}")
 
+            if spec.origin is None:
+                parser.error(f"module origin not found: {module_name}")
             args.script = Path(spec.origin)
             if sep:
                 args.module = module_name
@@ -835,7 +842,7 @@ def main():
             reloader = reloader_cls(script_module, watcher=watcher)
 
     if args.clear:
-        reloader._before_reload = lambda: os.system("clear")
+        reloader._before_reload = lambda: os.system("clear")  # type: ignore[assignment]
 
     watcher.start()
 

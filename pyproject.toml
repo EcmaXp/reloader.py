@@ -1,6 +1,6 @@
 [project]
 name = "reloader.py"
-version = "0.17.0"
+version = "0.17.1"
 description = "A simple script reloader"
 license = "MIT"
 authors = [{ name = "EcmaXp", email = "ecmaxp@ecmaxp.kr" }]
