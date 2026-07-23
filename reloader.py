@@ -19,6 +19,7 @@ import threading
 import traceback
 import warnings
 from collections import Counter
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from ctypes import c_long, py_object, pythonapi
 from importlib.abc import MetaPathFinder
@@ -28,7 +29,7 @@ from queue import Empty, Queue
 from threading import Event, Thread
 from time import sleep
 from types import CodeType, MemberDescriptorType, ModuleType
-from typing import Any, Callable, Iterator, Type, TypeVar, cast
+from typing import Any, ClassVar, Protocol, cast
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
@@ -36,32 +37,34 @@ from watchdog.observers.api import BaseObserver
 from watchdog.utils.event_debouncer import EventDebouncer
 
 __author__ = "EcmaXp"
-__version__ = "0.18.0"
+__version__ = "0.19.0"
 __license__ = "MIT"
 __url__ = "https://pypi.org/project/reloader.py/"
 __all__ = [
     "Interrupted",
+    "ReloadUnsupportedWarning",
     "Watcher",
     "Reloader",
-    "CodeLoopReloader",
-    "CodeDaemonReloader",
-    "ScriptModuleLoopReloader",
-    "ScriptModuleDaemonReloader",
-    "ScriptFuncLoopReloader",
-    "ScriptFuncDaemonReloader",
+    "LoopReloader",
+    "DaemonReloader",
+    "Target",
+    "ScriptTarget",
+    "FuncTarget",
+    "CodeTarget",
+    "ConsoleTarget",
 ]
+
+DEFAULT_DEBOUNCE_INTERVAL = 0.1
+
+REPLACEABLE_STMT_TYPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+type ReplaceableObj = type | Callable[..., Any]
+type ReloadEvent = CodeModule | Path
+type ReloadHook = Callable[[], None]
 
 
 class Interrupted(BaseException):
     pass
-
-
-T = TypeVar("T")
-
-DEFAULT_DEBOUNCE_INTERVAL = 0.1
-
-REPLACEABLE_AST_TYPES = ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
-REPLACEABLE_OBJ_TYPES = type | Callable
 
 
 class ReloadUnsupportedWarning(UserWarning):
@@ -70,39 +73,41 @@ class ReloadUnsupportedWarning(UserWarning):
 
 def create_module(name: str, file: str) -> ModuleType:
     module = ModuleType(name)
-    module.__file__ = file
-    module.__cached__ = None  # type: ignore[attr-defined]
-    module.__package__ = None
+    vars(module).update(__file__=file, __cached__=None, __package__=None)
     return module
 
 
-def print_exc(e):
-    limit = 0
-    for tb_frame, _ in reversed(list(traceback.walk_tb(e.__traceback__))):
-        if tb_frame.f_globals.get("__file__") == __file__:
+def print_exc(e: BaseException) -> None:
+    depth = 0
+    for frame, _ in reversed(list(traceback.walk_tb(e.__traceback__))):
+        if frame.f_globals.get("__file__") == __file__:
             break
 
-        limit -= 1
+        depth += 1
 
-    traceback.print_exc(limit=limit)
+    traceback.print_exc(limit=-depth)
 
 
-class FileSystemEventEmitter(FileSystemEventHandler):
+def clear_terminal() -> None:
+    os.system("clear")
+
+
+class FileWatchHandler(FileSystemEventHandler):
     def __init__(
         self,
         callback: Callable[[FileSystemEvent], None],
         observer: BaseObserver | None = None,
     ):
         self.observer = Observer() if observer is None else observer
-        self.files = set()
-        self.parents = set()
+        self.files: set[str] = set()
+        self.parents: set[str] = set()
         self.callback = callback
 
     def on_any_event(self, event: FileSystemEvent) -> None:
-        if event.src_path in self.files:
+        if os.fsdecode(event.src_path) in self.files:
             self.callback(event)
 
-    def schedule(self, path: Path | PathLike | str):
+    def schedule(self, path: Path | PathLike | str) -> None:
         path = Path(path).resolve()
         self.files.add(str(path))
         parent = str(path.parent)
@@ -116,7 +121,7 @@ class CodeChunk:
         self.file = file
         self.text = text
         self.stmt = stmt
-        self.code = compile(ast.Module(body=[self.stmt], type_ignores=[]), file, "exec")
+        self.code = compile(ast.Module(body=[stmt], type_ignores=[]), file, "exec")
         self.is_main = self.text.startswith("if __name__")
 
     def __hash__(self):
@@ -145,21 +150,19 @@ class CodeChunk:
         return int(lineno), int(end_lineno)
 
     def replace(self, new_code: str) -> CodeChunk:
-        if not isinstance(self.stmt, REPLACEABLE_AST_TYPES):
+        old_stmt = self.stmt
+        if not isinstance(old_stmt, REPLACEABLE_STMT_TYPES):
             raise ValueError("Only functions and classes are replaceable")
 
         new_stmts = ast.parse(new_code).body
         if len(new_stmts) != 1:
             raise ValueError("Only one function or class can be replaced at a time")
 
-        old_stmt = cast(REPLACEABLE_AST_TYPES, self.stmt)
         new_stmt = new_stmts[0]
-        if not isinstance(new_stmt, REPLACEABLE_AST_TYPES):
+        if not isinstance(new_stmt, REPLACEABLE_STMT_TYPES):
             raise ValueError("Only functions and classes are replaceable")
-        if type(old_stmt) != type(new_stmt):
+        if type(old_stmt) is not type(new_stmt):
             raise ValueError("New code must be the same type as the old code")
-
-        new_stmt = cast(REPLACEABLE_AST_TYPES, new_stmt)
         if old_stmt.name != new_stmt.name:
             raise ValueError("New code must have the same name as the old code")
 
@@ -275,6 +278,7 @@ class ModulePatcher:
 class CodeModule:
     def __init__(self, module: ModuleType):
         self.module = module
+        self.chunks: list[str | CodeChunk]
         try:
             self.chunks = self.load_chunks()
         except SyntaxError:
@@ -314,13 +318,14 @@ class CodeModule:
     def load_chunks(self) -> list[str | CodeChunk]:
         lines = self.load_lines()
         tree = ast.parse("".join(lines), self.file)
+        chunks: list[str | CodeChunk] = list(lines)
 
         for stmt in reversed(tree.body):
-            line, end_line = CodeChunk.get_linenos(stmt)
-            code_chunk = CodeChunk(self.file, "".join(lines[line - 1 : end_line]), stmt)
-            lines[line - 1 : end_line] = [code_chunk]  # type: ignore[call-overload]
+            lineno, end_lineno = CodeChunk.get_linenos(stmt)
+            text = "".join(lines[lineno - 1 : end_lineno])
+            chunks[lineno - 1 : end_lineno] = [CodeChunk(self.file, text, stmt)]
 
-        return lines  # type: ignore[return-value]
+        return chunks
 
     def iter_reloadable_code_chunks(
         self, *, with_main: bool = False
@@ -351,28 +356,27 @@ class CodeModule:
         self.patcher.exec(chunk, self.module.__dict__)
         self.executed[chunk] += 1
 
-    def get_code_chunk(self, obj: REPLACEABLE_OBJ_TYPES) -> CodeChunk:
+    def get_code_chunk(self, obj: ReplaceableObj) -> CodeChunk:
         for chunk in self.chunks:
-            if isinstance(chunk, CodeChunk) and isinstance(
-                chunk.stmt, REPLACEABLE_AST_TYPES
-            ):
-                chunk_stmt = cast(REPLACEABLE_AST_TYPES, chunk.stmt)
-                if chunk_stmt.name == obj.__name__:
-                    return chunk
+            if not isinstance(chunk, CodeChunk):
+                continue
+
+            stmt = chunk.stmt
+            if isinstance(stmt, REPLACEABLE_STMT_TYPES) and stmt.name == obj.__name__:
+                return chunk
 
         raise ValueError(f"Object {obj} not found")
 
     def replace_code_chunk(
-        self, old: CodeChunk | REPLACEABLE_OBJ_TYPES, new_code: str
+        self, old: CodeChunk | ReplaceableObj, new_code: str
     ) -> CodeChunk:
-        if isinstance(old, REPLACEABLE_OBJ_TYPES):
+        if not isinstance(old, CodeChunk):
             old = self.get_code_chunk(old)
 
         new_chunk = old.replace(new_code.rstrip("\n") + "\n")
         self.chunks[self.chunks.index(old)] = new_chunk
         self.executed.pop(old, None)
         self.reload_code_chunk(new_chunk)
-        self.executed[new_chunk] += 1
         return new_chunk
 
     def write(self):
@@ -402,8 +406,8 @@ class SysModulesWatcher(MetaPathFinder, Thread):
     def __init__(self, callback: Callable[[ModuleType], None]):
         super().__init__(name=type(self).__name__, daemon=True)
         self.callback = callback
-        self.running = None
-        self.found = set()
+        self.running: bool | None = None
+        self.found: set[str] = set()
         self.event = Event()
 
     def start(self):
@@ -451,20 +455,15 @@ class Watcher:
         debounce_interval: float = DEFAULT_DEBOUNCE_INTERVAL,
         disallowed_paths: set[Path] | None = None,
     ):
-        self.handlers: list[Callable[[list[CodeModule | Path]], None]] = []
-        self._code_modules: dict[str, CodeModule | ScriptModule] = {}
+        self.handlers: list[Callable[[list[ReloadEvent]], None]] = []
+        self._code_modules: dict[str, CodeModule] = {}
         self._resources: set[str] = set()
-        self._interrupt = None
         self._watchdog_observer = Observer()
         self._watchdog_debouncer = EventDebouncer(
-            debounce_interval_seconds=(
-                int(debounce_interval * 1000) / 1000
-                if debounce_interval
-                else sys.float_info.min
-            ),  # type: ignore[arg-type]
+            debounce_interval_seconds=cast(int, debounce_interval or sys.float_info.min),
             events_callback=self._events_callback,
         )
-        self._watchdog_handler = FileSystemEventEmitter(
+        self._watchdog_handler = FileWatchHandler(
             callback=self._watchdog_debouncer.handle_event,
             observer=self._watchdog_observer,
         )
@@ -479,18 +478,18 @@ class Watcher:
         )
 
     def _events_callback(self, events: list[FileSystemEvent]):
-        new_events = []
+        new_events: list[ReloadEvent] = []
         for event in events:
-            if isinstance(event, FileSystemEvent):
-                if event.event_type not in ("modified", "created"):
-                    continue
+            if event.event_type not in ("modified", "created"):
+                continue
 
-                code_module = self._code_modules.get(event.src_path)  # type: ignore[arg-type]
-                if code_module:
-                    new_events.append(code_module)
+            src_path = os.fsdecode(event.src_path)
+            code_module = self._code_modules.get(src_path)
+            if code_module:
+                new_events.append(code_module)
 
-                if event.src_path in self._resources:
-                    new_events.append(Path(event.src_path))
+            if src_path in self._resources:
+                new_events.append(Path(src_path))
 
         if new_events:
             for handler in self.handlers:
@@ -500,7 +499,7 @@ class Watcher:
         if self._check_module(module):
             self.watch_module(module)
 
-    def get_code_module(self, module_name: str) -> CodeModule | ScriptModule | None:
+    def get_code_module(self, module_name: str) -> CodeModule:
         for code_module in self._code_modules.values():
             if code_module.name == module_name:
                 return code_module
@@ -567,12 +566,85 @@ class Watcher:
                 thread.join()
 
 
+class Target(Protocol):
+    interruptible: ClassVar[bool]
+
+    @property
+    def global_dict(self) -> dict[str, Any]: ...
+
+    def exec(self) -> Any: ...
+
+
+class ScriptTarget:
+    interruptible: ClassVar[bool] = True
+
+    def __init__(self, script_module: ScriptModule):
+        self.script_module = script_module
+
+    @property
+    def global_dict(self) -> dict[str, Any]:
+        return self.script_module.module.__dict__
+
+    def exec(self):
+        self.script_module.run(with_main=True)
+
+
+class FuncTarget:
+    interruptible: ClassVar[bool] = False
+
+    def __init__(self, script_module: ScriptModule, module_name: str, func_name: str):
+        self.script_module = script_module
+        self.module_name = module_name
+        self.func_name = func_name
+
+    @property
+    def global_dict(self) -> dict[str, Any]:
+        return self.script_module.module.__dict__
+
+    def exec(self):
+        self.script_module.run(with_main=False)
+        try:
+            func = self.global_dict[self.func_name]
+        except KeyError:
+            raise ImportError(
+                f"cannot import name {self.func_name!r} from {self.module_name!r}"
+            ) from None
+
+        return func()
+
+
+class CodeTarget:
+    interruptible: ClassVar[bool] = False
+
+    def __init__(self, code: CodeType):
+        self.code = code
+        self.module = create_module("__main__", code.co_name)
+
+    @property
+    def global_dict(self) -> dict[str, Any]:
+        return self.module.__dict__
+
+    def exec(self):
+        return eval(self.code, self.global_dict, self.global_dict)
+
+
+class ConsoleTarget:
+    interruptible: ClassVar[bool] = False
+
+    def __init__(self, global_dict: dict[str, Any]):
+        self.global_dict = global_dict
+
+    def exec(self):
+        interactive_code.interact(local=self.global_dict)
+
+
 class Reloader:
-    def __init__(self, *, watcher: Watcher):
+    def __init__(self, *, watcher: Watcher, before_reload: ReloadHook | None = None):
         self.watcher = watcher
-        self._queue = Queue()
+        self.before_reload = before_reload
+        self._queue: Queue[list[ReloadEvent]] = Queue()
         self._running = False
-        self._interruptable_ident = None
+        self._interruptable_ident: int | None = None
 
     def __enter__(self):
         self._running = True
@@ -592,7 +664,7 @@ class Reloader:
         self._running = False
         self._interrupt()
 
-    def _events_callback(self, events: list[CodeModule | Path]):
+    def _events_callback(self, events: list[ReloadEvent]):
         if self._running:
             self._queue.put(events)
             self._interrupt()
@@ -605,33 +677,20 @@ class Reloader:
 
         self._before_reload()
 
-        code_modules = {
-            code_module for code_module in events if isinstance(code_module, CodeModule)
-        }
-
+        code_modules = {event for event in events if isinstance(event, CodeModule)}
         for code_module in code_modules:
-            self.reload(code_module)
+            self.reload_module(code_module)
 
         self._after_reload()
         self._queue.task_done()
 
-    def reload(
-        self,
-        code_module: CodeModule | ScriptModule,
-        is_main_script: bool = False,
-    ):
-        if is_main_script:
-            self._interruptable_ident = threading.get_ident()
-
+    def reload_module(self, code_module: CodeModule):
         try:
-            code_module.reload(with_main=is_main_script)
+            code_module.reload()
         except Interrupted:
             pass
-        except Exception as e:  # noqa
+        except Exception as e:
             print_exc(e)
-        finally:
-            if is_main_script:
-                self._interruptable_ident = None
 
     def _interrupt(self):
         if self._interruptable_ident is not None:
@@ -641,170 +700,94 @@ class Reloader:
             )
 
     def _before_reload(self):
-        pass
+        if self.before_reload is not None:
+            self.before_reload()
 
     def _after_reload(self):
         pass
 
 
-class ExecReloader(Reloader):
-    def exec(self):
-        raise NotImplementedError
+class LoopReloader(Reloader):
+    def __init__(
+        self,
+        target: Target,
+        *,
+        watcher: Watcher,
+        before_reload: ReloadHook | None = None,
+    ):
+        super().__init__(watcher=watcher, before_reload=before_reload)
+        self.target = target
 
-
-class LoopReloader(ExecReloader):
     def run(self):
         self._queue.put([])
         super().run()
 
     def _after_reload(self):
+        if self.target.interruptible:
+            self._interruptable_ident = threading.get_ident()
+
         try:
-            self.exec()
-        except Exception as e:  # noqa
+            self.target.exec()
+        except Interrupted:
+            pass
+        except Exception as e:
             print_exc(e)
+        finally:
+            self._interruptable_ident = None
 
 
-class DaemonReloader(ExecReloader):
-    def __init__(self, *, watcher: Watcher):
-        super().__init__(watcher=watcher)
-        self.thread = Thread(target=super().run, name=type(self).__name__, daemon=True)
-
-    def start(self):
-        self.thread.start()
+class DaemonReloader(Reloader):
+    def __init__(
+        self,
+        target: Target,
+        *,
+        watcher: Watcher,
+        before_reload: ReloadHook | None = None,
+    ):
+        super().__init__(watcher=watcher, before_reload=before_reload)
+        self.target = target
 
     def run(self):
-        self.start()
+        thread = Thread(target=super().run, name=type(self).__name__, daemon=True)
+        thread.start()
         try:
             self._before_reload()
             try:
-                self.exec()
-            except Exception as e:  # noqa
+                self.target.exec()
+            except Exception as e:
                 print_exc(e)
             self._after_reload()
         finally:
             self.stop()
-            self.join()
-
-    def join(self):
-        self.thread.join()
+            thread.join()
 
 
-class ScriptModuleReloader(Reloader):
-    def __init__(self, script_module: ScriptModule, *, watcher: Watcher):
-        super().__init__(watcher=watcher)
-        self.script_module = script_module
-
-    @property
-    def global_dict(self) -> dict[str, Any]:
-        return self.script_module.module.__dict__
-
-
-class ScriptModuleLoopReloader(ScriptModuleReloader, LoopReloader):
-    def exec(self):
-        return self.reload(self.script_module, is_main_script=True)
-
-
-class ScriptModuleDaemonReloader(ScriptModuleReloader, DaemonReloader):
-    def exec(self):
-        return self.script_module.run(with_main=True)
-
-
-class ScriptFuncReloader(ScriptModuleReloader):
-    def __init__(
-        self,
-        script_module: ScriptModule,
-        module_name: str,
-        func_name: str,
-        *,
-        watcher: Watcher,
-    ):
-        super().__init__(script_module, watcher=watcher)
-        self.module_name = module_name
-        self.func_name = func_name
-
-    def exec(self):
-        self.script_module.run(with_main=False)
-        try:
-            func = self.global_dict[self.func_name]
-        except KeyError:
-            raise ImportError(
-                f"cannot import name {self.func_name!r} from {self.module_name!r}"
-            ) from None
-
-        return func()
-
-
-class ScriptFuncLoopReloader(ScriptFuncReloader, ScriptModuleLoopReloader):
-    pass
-
-
-class ScriptFuncDaemonReloader(ScriptFuncReloader, ScriptModuleDaemonReloader):
-    pass
-
-
-class CodeReloader(Reloader):
-    def __init__(self, code: CodeType, *, watcher: Watcher):
-        super().__init__(watcher=watcher)
-        self.code = code
-        self.module = create_module("__main__", code.co_name)
-
-    @property
-    def global_dict(self) -> dict[str, Any]:
-        return self.module.__dict__
-
-    def exec(self):
-        return eval(self.code, self.global_dict, self.global_dict)
-
-
-class CodeLoopReloader(CodeReloader, LoopReloader):
-    pass
-
-
-class CodeDaemonReloader(CodeReloader, DaemonReloader):
-    pass
-
-
-class InteractiveReloader(DaemonReloader):
-    def __init__(self, global_dict: dict, *, watcher: Watcher):
-        super().__init__(watcher=watcher)
-        self.global_dict = global_dict
-
-    def exec(self):
-        interactive_code.interact(local=self.global_dict)
-
-
-def get_reloader_cls(reloader_cls: Type[T], loop: bool) -> Type[T]:
-    return {
-        CodeReloader: (CodeLoopReloader, CodeDaemonReloader),
-        ScriptModuleReloader: (ScriptModuleLoopReloader, ScriptModuleDaemonReloader),
-        ScriptFuncReloader: (ScriptFuncLoopReloader, ScriptFuncDaemonReloader),
-    }[reloader_cls][not loop]
-
-
-parser = argparse.ArgumentParser(description=(__doc__ or "").strip())
-parser.add_argument("-i", "--interactive", action="store_true")
-parser.add_argument("-c", "--code", type=str)
-parser.add_argument("-m", "--module", type=str)
-parser.add_argument("-f", "--func", type=str)
-parser.add_argument("-l", "--loop", action="store_true")
-parser.add_argument("-w", "--watch", type=Path, action="append", default=[])
-parser.add_argument("--clear", "-C", action="store_true")
-parser.add_argument("--debounce", "-d", type=float, default=DEFAULT_DEBOUNCE_INTERVAL)
-parser.add_argument("--no-cwd-python-path", "-P", action="store_true")
-parser.add_argument("--disallowed-path-types", type=str, action="append", default=[])
-parser.add_argument("--allowed-path-types", type=str, action="append", default=[])
-parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-parser.add_argument("script", type=Path, nargs=argparse.OPTIONAL)
-parser.add_argument("argv", type=str, nargs=argparse.REMAINDER)
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").strip())
+    parser.add_argument("-i", "--interactive", action="store_true")
+    parser.add_argument("-c", "--code", type=str)
+    parser.add_argument("-m", "--module", type=str)
+    parser.add_argument("-l", "--loop", action="store_true")
+    parser.add_argument("-w", "--watch", type=Path, action="append", default=[])
+    parser.add_argument("--clear", "-C", action="store_true")
+    parser.add_argument("--debounce", "-d", type=float, default=DEFAULT_DEBOUNCE_INTERVAL)
+    parser.add_argument("--no-cwd-python-path", "-P", action="store_true")
+    parser.add_argument("--disallowed-path-types", type=str, action="append", default=[])
+    parser.add_argument("--allowed-path-types", type=str, action="append", default=[])
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("script", type=Path, nargs=argparse.OPTIONAL)
+    parser.add_argument("argv", type=str, nargs=argparse.REMAINDER)
+    return parser
 
 
 def main():
+    parser = build_parser()
     args = parser.parse_args()
     if not args.loop and args.watch:
         parser.error("argument -w/--watch: --loop is required")
 
-    if args.code and (args.module or args.func):
-        parser.error("argument -c/--code: not allowed with -m/--module or -f/--func")
+    if args.code and args.module:
+        parser.error("argument -c/--code: not allowed with -m/--module")
 
     if not args.no_cwd_python_path:
         sys.path.insert(0, str(Path.cwd().resolve()))
@@ -827,30 +810,27 @@ def main():
     for path in args.watch:
         watcher.watch_resource(path)
 
+    target: Target
     if args.code:
         if args.script is not None:
-            args.argv.insert(0, args.script)
+            args.argv.insert(0, str(args.script))
             args.script = None
 
         code = compile(args.code, "<code>", "single")
         sys.argv = [code.co_name, *args.argv]
-
-        reloader_cls = get_reloader_cls(CodeReloader, loop=args.loop)
-        reloader = reloader_cls(code, watcher=watcher)
+        target = CodeTarget(code)
     else:
+        module_name = func_name = ""
         if args.module:
-            module_name, sep, func_name = args.module.partition(":")
+            module_name, _, func_name = args.module.partition(":")
 
             spec = importlib.util.find_spec(module_name)
             if not spec:
                 parser.error(f"module not found: {module_name}")
-
             if spec.origin is None:
                 parser.error(f"module origin not found: {module_name}")
+
             args.script = Path(spec.origin)
-            if sep:
-                args.module = module_name
-                args.func = func_name
 
         if not args.script:
             args.script = Path(interactive_code.__file__)
@@ -860,26 +840,20 @@ def main():
         if (script_path / "__main__.py").exists():
             script_path /= "__main__.py"
 
-        script_path = str(script_path)
+        sys.argv = [str(script_path), *args.argv]
+        script_module = watcher.watch_script(script_path)
 
-        sys.argv = [script_path, *args.argv]
-
-        script_module = watcher.watch_script(Path(script_path))
-
-        if args.func:
-            reloader_cls = get_reloader_cls(ScriptFuncReloader, loop=args.loop)
-            reloader = reloader_cls(
-                script_module,
-                args.module,
-                args.func,
-                watcher=watcher,
-            )
+        if func_name:
+            target = FuncTarget(script_module, module_name, func_name)
         else:
-            reloader_cls = get_reloader_cls(ScriptModuleReloader, loop=args.loop)
-            reloader = reloader_cls(script_module, watcher=watcher)
+            target = ScriptTarget(script_module)
 
-    if args.clear:
-        reloader._before_reload = lambda: os.system("clear")  # type: ignore[assignment]
+    reloader_cls = LoopReloader if args.loop else DaemonReloader
+    reloader = reloader_cls(
+        target,
+        watcher=watcher,
+        before_reload=clear_terminal if args.clear else None,
+    )
 
     watcher.start()
 
@@ -887,11 +861,7 @@ def main():
         reloader.run()
     finally:
         if args.interactive:
-            interactive = InteractiveReloader(
-                reloader.global_dict,
-                watcher=watcher,
-            )
-            interactive.run()
+            DaemonReloader(ConsoleTarget(target.global_dict), watcher=watcher).run()
 
 
 if __name__ == "__main__":
