@@ -1,6 +1,6 @@
 [project]
 name = "reloader.py"
-version = "0.19.0"
+version = "0.20.0"
 description = "A simple script reloader"
 readme = "README.md"
 license = "MIT"
